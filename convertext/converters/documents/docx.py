@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import docx
+from docx.oxml.ns import qn
 
 from convertext.converters.utils import escape_html
 from convertext.converters.base import BaseConverter, Document
@@ -36,71 +37,73 @@ class DocxConverter(BaseConverter):
         return False
 
     def _read_docx(self, path: Path, config: Dict[str, Any]) -> Document:
-        """Read DOCX into intermediate Document with full formatting."""
+        """Read DOCX into a Document, in body order: paragraphs, lists, tables and images."""
+        from docx.table import Table
         doc = Document()
         docx_doc = docx.Document(str(path))
 
-        core_props = docx_doc.core_properties
-        doc.metadata = {
-            'title': core_props.title or '',
-            'author': core_props.author or '',
-            'subject': core_props.subject or '',
-        }
+        core = docx_doc.core_properties
+        doc.metadata = {'title': core.title or '', 'author': core.author or '',
+                        'subject': core.subject or ''}
+        if core.language:
+            doc.metadata['language'] = core.language
 
-        for para in docx_doc.paragraphs:
-            _add_para_images(para, docx_doc.part, doc)
+        numbering = _numbering(docx_doc)
+        items: List[list] = []
+        ordered = False
+        page_break = False
 
-            style = para.style.name if para.style is not None else ''
-            if style.startswith('Heading'):
-                try:
-                    level = int(style.replace('Heading ', ''))
-                except ValueError:
-                    level = 1
-                if para.text.strip():
-                    doc.add_heading(para.text.strip(), level)
+        def add(block_adder, *args, **kwargs):
+            nonlocal page_break
+            block_adder(*args, **kwargs)
+            if page_break:
+                doc.content[-1]['page_break'] = True
+                page_break = False
 
-            elif style.startswith('List'):
+        def flush_list():
+            if items:
+                add(doc.add_list, [_runs_text(r) for r in items], ordered=ordered)
+                if any(_formatted(r) for r in items):
+                    doc.content[-1]['item_runs'] = [list(r) for r in items]
+                items.clear()
+
+        for item in docx_doc.iter_inner_content():
+            if isinstance(item, Table):
+                flush_list()
+                rows = _table_rows(item)
+                if rows:
+                    add(doc.add_table, rows=rows[1:], headers=rows[0] if len(rows) > 1 else None)
                 continue
 
-            else:
-                if para.text.strip():
-                    if len(para.runs) == 1 and not any([
-                        para.runs[0].bold,
-                        para.runs[0].italic,
-                        para.runs[0].underline
-                    ]):
-                        doc.add_paragraph(para.text.strip())
-                    else:
-                        # Group the paragraph's runs into ONE paragraph block so a
-                        # formatted word does not become its own paragraph downstream.
-                        runs = []
-                        for run in para.runs:
-                            if not run.text:
-                                continue
-                            color = None
-                            if run.font.color and run.font.color.rgb:
-                                rgb = run.font.color.rgb
-                                color = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
-                            runs.append({
-                                'text': run.text,
-                                'bold': run.bold or False,
-                                'italic': run.italic or False,
-                                'underline': run.underline or False,
-                                'color': color,
-                                'font': run.font.name,
-                                'size': int(run.font.size.pt) if run.font.size else None,
-                            })
-                        doc.add_paragraph(para.text.strip(), runs=runs)
+            para = item
+            where = _page_break(para)
+            if where == 'before':
+                page_break = True
+            for name, data in _para_images(para, docx_doc.part):
+                flush_list()
+                add(doc.add_image, name, data, image_format(name))
 
-        for table in docx_doc.tables:
-            rows = []
-            for row in table.rows:
-                row_data = [cell.text.strip() for cell in row.cells]
-                rows.append(row_data)
+            runs = _para_runs(para)
+            text = _runs_text(runs)
+            style = para.style.name if para.style is not None else ''
+            kind = _list_kind(para, style, numbering)
+            if kind is not None and text:
+                if items and kind != ordered:
+                    flush_list()
+                ordered = kind
+                items.append(runs)
+            elif text:
+                flush_list()
+                level = _heading_level(style)
+                if level:
+                    add(doc.add_heading, text, level)
+                else:
+                    add(doc.add_paragraph, text, runs=runs if _formatted(runs) else None)
+            if where == 'after':
+                flush_list()
+                page_break = True
 
-            if rows:
-                doc.add_table(rows=rows[1:], headers=rows[0] if len(rows) > 1 else None)
-
+        flush_list()
         return doc
 
     def _write_txt(self, doc: Document, path: Path) -> bool:
@@ -172,16 +175,114 @@ _DRAWING_NS = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
 _EMBED_ATTR = ('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
                'embed')
 
-def _add_para_images(para, part, doc: Document) -> None:
-    """Add images embedded in a paragraph, in the order they appear in it."""
+def _para_images(para, part):
+    """(name, data) of images embedded in a paragraph, in the order they appear in it."""
     for blip in para._p.findall('.//a:blip', _DRAWING_NS):
         rel_id = blip.get(_EMBED_ATTR)
         if not rel_id:
-            continue
+            continue  # a linked, not embedded, picture: there are no bytes to carry
         try:
             image_part = part.related_parts[rel_id]
-            data = image_part.blob
-        except Exception:
+        except KeyError:
             continue
-        name = str(image_part.partname)
-        doc.add_image(name, data, image_format(name))
+        yield str(image_part.partname), image_part.blob
+
+
+def _numbering(docx_doc):
+    try:
+        return docx_doc.part.numbering_part.element
+    except (KeyError, NotImplementedError):
+        return None
+
+
+def _list_kind(para, style: str, numbering):
+    """None for an ordinary paragraph, else whether the list item is numbered."""
+    p_pr = para._p.pPr
+    num_pr = p_pr.numPr if p_pr is not None else None
+    if num_pr is None and not style.startswith('List'):
+        return None
+    if 'Number' in style or 'Bullet' in style:
+        return 'Number' in style
+    if num_pr is None or num_pr.numId is None or numbering is None:
+        return False
+    level = num_pr.ilvl.val if num_pr.ilvl is not None else 0
+    abstract = numbering.xpath(f'./w:num[@w:numId="{num_pr.numId.val}"]/w:abstractNumId/@w:val')
+    formats = numbering.xpath(f'./w:abstractNum[@w:abstractNumId="{abstract[0]}"]/w:lvl[@w:ilvl="{level}"]'
+                              f'/w:numFmt/@w:val') if abstract else []
+    return bool(formats) and formats[0] not in ('bullet', 'none')
+
+
+def _heading_level(style: str) -> int:
+    if style == 'Title':
+        return 1
+    if style.startswith('Heading'):
+        number = style[len('Heading'):].strip()
+        return int(number) if number.isdigit() else 1
+    return 0
+
+
+def _page_break(para):
+    """'before' or 'after' the paragraph's text when it forces a new page, else None."""
+    if para.paragraph_format.page_break_before:
+        return 'before'
+    seen_text = False
+    for el in para._p.iter(qn('w:t'), qn('w:br')):
+        if el.tag == qn('w:t'):
+            seen_text = seen_text or bool(el.text)
+        elif el.get(qn('w:type')) == 'page':
+            return 'after' if seen_text else 'before'
+    return None
+
+
+def _run(run, href=None) -> dict:
+    font = run.font
+    out = {'text': run.text, 'bold': bool(run.bold), 'italic': bool(run.italic)}
+    for key, value in (('underline', run.underline), ('strike', font.strike),
+                       ('sup', font.superscript), ('sub', font.subscript)):
+        if value:
+            out[key] = True
+    if href:
+        out['href'] = href
+    return out
+
+
+def _para_runs(para) -> list:
+    """The paragraph's runs, hyperlinked text included, trimmed at both ends."""
+    from docx.text.hyperlink import Hyperlink
+    runs = []
+    for item in para.iter_inner_content():
+        if isinstance(item, Hyperlink):
+            runs += [_run(r, item.url if item.address else None) for r in item.runs]
+        else:
+            runs.append(_run(item))
+    runs = [r for r in runs if r['text']]
+    while runs and not runs[0]['text'].strip():
+        runs.pop(0)
+    while runs and not runs[-1]['text'].strip():
+        runs.pop()
+    if runs:
+        runs[0] = {**runs[0], 'text': runs[0]['text'].lstrip()}
+        runs[-1] = {**runs[-1], 'text': runs[-1]['text'].rstrip()}
+    return runs
+
+
+def _runs_text(runs: list) -> str:
+    return ''.join(r['text'] for r in runs)
+
+
+def _formatted(runs: list) -> bool:
+    return any(value is True or key == 'href' for r in runs for key, value in r.items())
+
+
+def _table_rows(table) -> List[List[str]]:
+    """Cell text per row; a merged cell counts once, not once per grid column it spans."""
+    rows = []
+    for row in table.rows:
+        cells, seen = [], set()
+        for cell in row.cells:
+            if id(cell._tc) not in seen:
+                seen.add(id(cell._tc))
+                cells.append(cell.text.strip())
+        if any(cells):
+            rows.append(cells)
+    return rows

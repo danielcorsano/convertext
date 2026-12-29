@@ -2,7 +2,6 @@
 
 from pathlib import Path
 import tempfile
-import os
 
 
 def test_markdown_to_html_conversion():

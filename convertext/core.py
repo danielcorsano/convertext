@@ -223,11 +223,12 @@ class ConversionEngine:
 
     def _get_target_path(self, source_path: Path, target_format: str,
                          config: Config) -> Path:
-        """Determine output file path based on config."""
+        """Determine output file path based on config, creating its directory if needed."""
         output_dir = config.get('output.directory')
 
         if output_dir:
-            output_dir = Path(output_dir)
+            output_dir = Path(output_dir).expanduser()  # a config file's '~' is not expanded by a shell
+            output_dir.mkdir(parents=True, exist_ok=True)
         else:
             output_dir = source_path.parent
 

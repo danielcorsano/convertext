@@ -1,17 +1,20 @@
 """Shared source readers producing the intermediate Document.
 
-One implementation each for plain text, HTML and Markdown, used by every
-converter that ingests these formats. Plain-text parsing understands the
-``Title`` / ``=====`` / ``By: Author`` header; HTML and Markdown capture
-paragraphs and headings (h1-h6).
+One implementation each for plain text, HTML, Markdown and PDF, used by every
+converter that ingests these formats, plus ``read_source`` to dispatch on the
+extension. Plain-text parsing understands the ``Title`` / ``=====`` /
+``By: Author`` header; HTML, Markdown, EPUB and Kindle text all go through
+``collect_blocks``.
 """
 
 import base64
+import codecs
 import hashlib
 import posixpath
 import re
+import warnings
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
 from convertext.converters.base import Document
@@ -21,13 +24,42 @@ def _encoding(config: Optional[Dict[str, Any]]) -> str:
     return (config or {}).get('documents', {}).get('encoding', 'utf-8')
 
 
-def read_txt(path: Path, config: Optional[Dict[str, Any]] = None) -> Document:
-    """Read plain text, honoring an optional Title / By: header."""
-    doc = Document()
-    with open(path, 'r', encoding=_encoding(config)) as f:
-        content = f.read()
+_BOMS = ((codecs.BOM_UTF8, 'utf-8-sig'), (codecs.BOM_UTF32_LE, 'utf-32'),
+         (codecs.BOM_UTF32_BE, 'utf-32'), (codecs.BOM_UTF16_LE, 'utf-16'),
+         (codecs.BOM_UTF16_BE, 'utf-16'))
 
-    lines = content.split('\n')
+
+def decode_text(raw: bytes, encoding: str = 'utf-8', strict: bool = False) -> str:
+    """Decode a text file: a byte-order mark wins, then the configured encoding.
+
+    Undecodable input falls back to Windows-1252 with a warning, or raises
+    UnicodeDecodeError when ``strict`` (so a parser can honour a declared charset).
+    """
+    for bom, codec in _BOMS:
+        if raw.startswith(bom):
+            return raw.decode(codec)
+    try:
+        return raw.decode(encoding)
+    except UnicodeDecodeError:
+        if strict:
+            raise
+        warnings.warn(f"Text is not valid {encoding}; read as Windows-1252", stacklevel=3)
+        return raw.decode('cp1252', errors='replace')
+
+
+def _read_lines(path: Path, config: Optional[Dict[str, Any]]) -> str:
+    text = decode_text(path.read_bytes(), _encoding(config))
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def read_txt(path: Path, config: Optional[Dict[str, Any]] = None) -> Document:
+    """Read plain text, honoring an optional Title / By: header.
+
+    Paragraphs are separated by blank lines; the line breaks inside one are
+    the file's wrapping, not the author's, so its lines join with spaces.
+    """
+    doc = Document()
+    lines = _read_lines(path, config).split('\n')
     i = 0
     if len(lines) >= 2 and lines[1].strip() and all(c == '=' for c in lines[1].strip()):
         doc.metadata['title'] = lines[0].strip()
@@ -40,9 +72,10 @@ def read_txt(path: Path, config: Optional[Dict[str, Any]] = None) -> Document:
         while i < len(lines) and not lines[i].strip():
             i += 1
 
-    for para in '\n'.join(lines[i:]).split('\n\n'):
-        if para.strip():
-            doc.add_paragraph(para.strip())
+    for para in re.split(r'\n[ \t]*\n', '\n'.join(lines[i:])):
+        text = ' '.join(line.strip() for line in para.split('\n') if line.strip())
+        if text:
+            doc.add_paragraph(text)
     return doc
 
 
@@ -50,6 +83,21 @@ def image_format(filename: str) -> str:
     """Normalise an image filename's extension to the format tag writers use."""
     fmt = Path(filename).suffix.lstrip('.').lower()
     return 'jpg' if fmt in ('', 'jpeg') else fmt
+
+
+def data_uri_image(href: str):
+    """Decode a base64 ``data:`` image URI to (name, data, format), or None."""
+    header, _, payload = href.partition(',')
+    if 'base64' not in header:
+        return None
+    try:
+        data = base64.b64decode(payload)
+    except ValueError:
+        return None
+    subtype = header.split('/')[-1].split(';')[0]
+    # blake2b, not md5: fast, and md5 is unavailable on FIPS-locked hosts.
+    name = f'data:{hashlib.blake2b(data, digest_size=8).hexdigest()}'
+    return name, data, image_format(f'x.{subtype}')
 
 
 def file_image_resolver(base_dir: Path):
@@ -60,17 +108,7 @@ def file_image_resolver(base_dir: Path):
     """
     def resolve(href: str):
         if href.startswith('data:'):
-            header, _, payload = href.partition(',')
-            if 'base64' not in header:
-                return None
-            try:
-                data = base64.b64decode(payload)
-            except Exception:
-                return None
-            subtype = header.split('/')[-1].split(';')[0]
-            # blake2b, not md5: fast, and md5 is unavailable on FIPS-locked hosts.
-            name = f'data:{hashlib.blake2b(data, digest_size=8).hexdigest()}'
-            return name, data, image_format(f'x.{subtype}')
+            return data_uri_image(href)
 
         # Treat a rooted href as relative to the document, not to the filesystem.
         relative = unquote(href).lstrip('/\\')
@@ -88,8 +126,11 @@ def read_html(path: Path, config: Optional[Dict[str, Any]] = None) -> Document:
     """Read HTML (or .htm), capturing title, paragraphs, headings and images."""
     from bs4 import BeautifulSoup
     doc = Document()
-    with open(path, 'r', encoding=_encoding(config)) as f:
-        content = f.read()
+    raw = path.read_bytes()
+    try:
+        content: Any = decode_text(raw, _encoding(config), strict=True)
+    except UnicodeDecodeError:
+        content = raw  # the parser honours the page's declared charset
     soup = BeautifulSoup(content, 'html.parser')
 
     title_tag = soup.find('title')
@@ -100,21 +141,32 @@ def read_html(path: Path, config: Optional[Dict[str, Any]] = None) -> Document:
         if h1 and h1.get_text().strip():
             doc.metadata['title'] = h1.get_text().strip()
 
+    def load_stylesheet(href: str):
+        if '://' in href:
+            return None
+        try:
+            return (path.parent / unquote(href.split('#')[0].split('?')[0]).lstrip('/\\')).read_text(
+                encoding=_encoding(config), errors='replace')
+        except (OSError, ValueError):
+            return None
+
     collect_blocks(soup, doc, src=path.name,
-                   resolve_image=file_image_resolver(path.parent))
+                   resolve_image=file_image_resolver(path.parent),
+                   load_stylesheet=load_stylesheet)
     return doc
 
 
 def read_markdown(path: Path, config: Optional[Dict[str, Any]] = None) -> Document:
-    """Read Markdown, capturing paragraphs and headings."""
+    """Read Markdown, capturing its blocks and images; the first h1 is the title."""
     import markdown
     from bs4 import BeautifulSoup
     doc = Document()
-    with open(path, 'r', encoding=_encoding(config)) as f:
-        content = f.read()
-    html = markdown.markdown(content, extensions=['tables', 'fenced_code'])
+    html = markdown.markdown(_read_lines(path, config), extensions=['tables', 'fenced_code'])
     soup = BeautifulSoup(html, 'html.parser')
-    collect_blocks(soup, doc)
+    h1 = soup.find('h1')
+    if h1 and h1.get_text().strip():
+        doc.metadata['title'] = h1.get_text().strip()
+    collect_blocks(soup, doc, src=path.name, resolve_image=file_image_resolver(path.parent))
     return doc
 
 
@@ -217,138 +269,372 @@ def read_source(path: Path, config: Optional[Dict[str, Any]] = None) -> Document
     raise ValueError(f"Unsupported source format: {fmt}")
 
 
-def _paragraph_runs(el):
-    """Split a <p>-like element into inline runs carrying bold/italic/href."""
-    from bs4 import NavigableString
-    runs = []
-
-    def walk(node, bold, italic, href):
-        for child in node.children:
-            if isinstance(child, NavigableString):
-                s = str(child)
-                if s:
-                    run = {'text': s, 'bold': bold, 'italic': italic}
-                    if href:
-                        run['href'] = href
-                    runs.append(run)
-            else:
-                name = (child.name or '').lower()
-                walk(child, bold or name in ('b', 'strong'), italic or name in ('i', 'em'),
-                     child.get('href') if name == 'a' else href)
-
-    walk(el, False, False, None)
-    return runs
-
-
 _HEADINGS = {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}
-_CONTAINERS = ['ul', 'ol', 'table', 'blockquote']
+_SKIP = {'head', 'script', 'style', 'title', 'meta', 'link', 'noscript', 'template', 'object'}
+_BLOCKS = _HEADINGS | {
+    'p', 'div', 'ul', 'ol', 'dl', 'dt', 'dd', 'li', 'table', 'tr', 'td', 'th', 'tbody', 'thead',
+    'tfoot', 'caption', 'blockquote', 'pre', 'section', 'article', 'aside', 'header', 'footer',
+    'main', 'nav', 'figure', 'figcaption', 'center', 'address', 'hr', 'body', 'html', 'form',
+    'fieldset', 'details', 'summary',
+}
+_TAG_FLAGS = {
+    'b': 'bold', 'strong': 'bold', 'i': 'italic', 'em': 'italic', 'cite': 'italic',
+    'var': 'italic', 'dfn': 'italic', 'u': 'underline', 'ins': 'underline', 's': 'strike',
+    'strike': 'strike', 'del': 'strike', 'sup': 'sup', 'sub': 'sub', 'code': 'mono', 'tt': 'mono',
+    'kbd': 'mono', 'samp': 'mono',
+}
+_RUN_FLAGS = ('bold', 'italic', 'underline', 'strike', 'sup', 'sub', 'mono')
+_SHOWN_ALIGN = ('center', 'right')  # justified/left is every reader's default
+_SCHEME = re.compile(r'[a-zA-Z][a-zA-Z0-9+.-]*:')
+_SPACES = re.compile(r'[ \t\n\r\f]+')  # HTML whitespace only: a no-break space is content
 
 
-def collect_blocks(soup, doc: Document, src: str = '', resolve_image=None) -> None:
-    """Append content blocks from a parsed HTML tree.
+def _tidy_runs(runs: list, pre: bool = False) -> list:
+    """Collapse whitespace across runs the way a browser renders it, then merge like runs.
 
-    Captures headings, paragraphs (keeping <b>/<i>/<em>/<strong> as runs so rich
-    writers preserve bold/italic, and <a href> as a run's href), lists, tables,
-    blockquotes and code blocks. Elements nested inside a captured container are
-    skipped (rendered whole).
-
-    ``src`` names the source document so element ids become ``anchors`` on the
-    next block, letting ebook writers resolve internal links. ``resolve_image``
-    maps an <img> src to ``(name, data, format)`` (or None) to capture inline
-    images; omitted, images are ignored as before.
+    Spaces at the start, at the end and around a line break vanish; a run of
+    spaces spanning two runs counts once. Preformatted text keeps its spacing.
     """
-    for br in soup.find_all('br'):
-        br.replace_with('\n')  # <br> yields no text, fusing the words around it
+    out: list = []
+    last = '\n'
+    for run in runs:
+        text = run['text']
+        if pre:
+            out.append(run)
+            continue
+        if text == '\n':
+            while out and out[-1]['text'] != '\n':
+                stripped = out[-1]['text'].rstrip(' ')
+                if stripped:
+                    out[-1] = {**out[-1], 'text': stripped}
+                    break
+                out.pop()
+            out.append(run)
+            last = '\n'
+            continue
+        if last in ' \n':
+            text = text.lstrip(' ')
+        if text:
+            out.append({**run, 'text': text})
+            last = text[-1]
+    if pre and out:
+        out[0] = {**out[0], 'text': out[0]['text'].lstrip('\n')}
+    while out and not out[-1]['text'].rstrip(' \n'):
+        out.pop()
+    while out and out[0]['text'] == '\n':
+        out.pop(0)
+    if out:
+        out[-1] = {**out[-1], 'text': out[-1]['text'].rstrip(' \n' if not pre else ' \n\t')}
 
-    tags = ['p', 'pre', 'div', *_HEADINGS, *_CONTAINERS]
-    tagset = set(tags)
-    pending = [src] if src else []
-    seen_images = set()
-    src_dir = posixpath.dirname(src)
+    merged: list = []
+    for run in out:
+        if not run['text']:
+            continue
+        if merged and {k: v for k, v in merged[-1].items() if k != 'text'} == \
+                {k: v for k, v in run.items() if k != 'text'}:
+            merged[-1] = {**merged[-1], 'text': merged[-1]['text'] + run['text']}
+        else:
+            merged.append(run)
+    return merged
 
-    def anchor_key(href):
+
+def _run_text(runs: list) -> str:
+    return ''.join(r['text'] for r in runs)
+
+
+def _is_formatted(runs: list) -> bool:
+    return any(r.get(f) for r in runs for f in (*_RUN_FLAGS, 'href'))
+
+
+class _BlockCollector:
+    """Walk an HTML tree depth-first, turning it into Document blocks.
+
+    Block elements (paragraphs, headings, lists, tables, containers) end the
+    paragraph being built; inline elements and text accumulate into it as runs
+    carrying bold/italic/underline/strike/sup/sub/monospace and links, from tags
+    and CSS alike. Centred and right-aligned blocks keep their alignment. Text loose in a container becomes a paragraph of its own, so mixed
+    content is never dropped. Hidden elements, comments and processing
+    instructions contribute nothing.
+    """
+
+    def __init__(self, doc: Document, src: str, resolve_image, styles, carry=()):
+        self.doc = doc
+        self.src = src
+        self.src_dir = posixpath.dirname(src)
+        self.resolve_image = resolve_image
+        self.styles = styles
+        self.pending: list = list(carry) + ([src] if src else [])
+        self.runs: list = []
+        self.para: dict = {}
+        self.page_break = False
+        self.seen_images: set = set()
+
+    # ── output ──
+
+    def add_block(self, add, *args, **kwargs) -> Optional[dict]:
+        """Append a block via a Document method, giving it queued anchors and flags."""
+        before = len(self.doc.content)
+        add(*args, **kwargs)
+        if len(self.doc.content) == before:
+            return None
+        block = self.doc.content[-1]
+        if self.pending:
+            block.setdefault('anchors', []).extend(self.pending)
+            self.pending.clear()
+        if self.page_break:
+            block['page_break'] = True
+            self.page_break = False
+        return block
+
+    def flush(self) -> None:
+        """Emit the paragraph built so far, if it holds any text."""
+        runs = _tidy_runs(self.runs, pre=self.para.get('pre', False))
+        para, self.runs, self.para = self.para, [], {}
+        text = _run_text(runs)
+        if not text.strip():
+            return
+        block = self.add_block(self.doc.add_paragraph, text,
+                               runs=runs if _is_formatted(runs) else None)
+        if block is not None:
+            block.update(para)
+
+    def add_image(self, img, src=None) -> None:
+        if self.resolve_image is None or id(img) in self.seen_images:
+            return
+        self.seen_images.add(id(img))
+        src = src or img.get('src')
+        resolved = self.resolve_image(str(src)) if src else None
+        if resolved:
+            self.add_block(self.doc.add_image, *resolved)
+
+    def add_svg_images(self, svg) -> None:
+        """Images an <svg> wrapper shows (EPUB tools wrap covers and full-page art this way)."""
+        for image in svg.find_all('image'):
+            href = image.get('xlink:href') or image.get('href')
+            if href:
+                self.add_image(image, href)
+
+    # ── tree walking ──
+
+    def anchor_key(self, href: str) -> str:
         """Rewrite a document-relative href to the same key space as ``anchors``."""
-        if not href or '://' in href:
+        if not href or _SCHEME.match(href):
             return href
         href = unquote(href)  # hrefs are URIs; the paths they name are not encoded
         if href.startswith('#'):
-            return f'{src}{href}'
+            return f'{self.src}{href}'
         target, _, fragment = href.partition('#')
-        target = posixpath.normpath(posixpath.join(src_dir, target)) if src_dir else target
+        if self.src_dir:
+            target = posixpath.normpath(posixpath.join(self.src_dir, target))
         return f'{target}#{fragment}' if fragment else target
 
-    def attach(index):
-        """Point queued ids at the first block this element produced."""
-        if pending and index < len(doc.content):
-            doc.content[index].setdefault('anchors', []).extend(pending)
-            pending.clear()
+    def note_anchors(self, el) -> None:
+        for attr in ('id', 'name') if el.name == 'a' else ('id',):
+            value = el.get(attr)
+            if value and f'{self.src}#{value}' not in self.pending:
+                self.pending.append(f'{self.src}#{value}')
 
-    def add_images(el):
-        if resolve_image is None:
+    def own_flags(self, el) -> dict:
+        flags = self.styles.flags(el) if self.styles else {}
+        tag_flag = _TAG_FLAGS.get(el.name)
+        if tag_flag and tag_flag not in flags:
+            flags = {**flags, tag_flag: True}
+        if 'align' not in flags:
+            align = 'center' if el.name == 'center' else str(el.get('align') or '').lower()
+            if align in ('center', 'right', 'left', 'justify'):
+                flags = {**flags, 'align': align}
+        return flags
+
+    def hidden(self, el, flags: dict) -> bool:
+        return el.name in _SKIP or el.has_attr('hidden') or flags.get('hidden', False)
+
+    def text(self, value: str, state: dict) -> None:
+        if not value:
             return
-        for img in ([el] if el.name == 'img' else el.find_all('img')):
-            if id(img) in seen_images:
+        if state.get('pre'):
+            value = value.replace('\r\n', '\n').replace('\r', '\n').expandtabs(8)
+        else:
+            value = _SPACES.sub(' ', value)
+        self._append(value, state)
+
+    def line_break(self, state: dict) -> None:
+        self._append('\n', state)
+
+    def _append(self, value: str, state: dict) -> None:
+        if not self.runs:
+            self.para = {k: True for k in ('quote', 'pre') if state.get(k)}
+            if state.get('align') in _SHOWN_ALIGN:
+                self.para['align'] = state['align']
+        run = {'text': value, 'bold': state.get('bold', False), 'italic': state.get('italic', False)}
+        for flag in ('underline', 'strike', 'sup', 'sub', 'mono'):
+            if state.get(flag):
+                run[flag] = True
+        if state.get('href'):
+            run['href'] = state['href']
+        self.runs.append(run)
+
+    def walk(self, node, state: dict) -> None:
+        """Process a node's children: text and inline elements accumulate, blocks flush."""
+        from bs4 import NavigableString, CData
+        for child in node.children:
+            if isinstance(child, NavigableString):
+                if type(child) in (NavigableString, CData):  # not comments, PIs, doctypes
+                    self.text(str(child), state)
                 continue
-            seen_images.add(id(img))
-            resolved = resolve_image(img.get('src')) if img.get('src') else None
-            if resolved:
-                doc.add_image(*resolved)
+            name = (child.name or '').lower()
+            flags = self.own_flags(child)
+            if self.hidden(child, flags):
+                continue
+            if name in _BLOCKS:
+                self.block(child, name, flags, state)
+                continue
+            self.note_anchors(child)
+            if name == 'br':
+                self.line_break(state)
+            elif name in ('img', 'svg'):
+                self.flush()  # the text before an image stays before it
+                self.add_svg_images(child) if name == 'svg' else self.add_image(child)
+            else:
+                inner = {**state, **{k: v for k, v in flags.items() if k in _RUN_FLAGS}}
+                if name == 'a' and child.get('href'):
+                    inner['href'] = self.anchor_key(str(child.get('href')))
+                self.walk(child, inner)
 
-    for el in soup.find_all(lambda t: t.name in tagset or t.name == 'img' or t.has_attr('id')):
-        if el.has_attr('id'):
-            pending.append(f"{src}#{el['id']}")
+    def inline_runs(self, el, state: dict) -> list:
+        """Runs of an element read as one line of text (headings, list items, cells)."""
+        saved_runs, saved_para = self.runs, self.para
+        self.runs, self.para = [], {}
+        self._inline(el, {**state, 'pre': False})
+        runs = _tidy_runs(self.runs)
+        self.runs, self.para = saved_runs, saved_para
+        return runs
 
-        name = (el.name or '').lower()
-        start = len(doc.content)
+    def _inline(self, el, state: dict) -> None:
+        from bs4 import NavigableString, CData
+        for child in el.children:
+            if isinstance(child, NavigableString):
+                if type(child) in (NavigableString, CData):
+                    self.text(str(child), state)
+                continue
+            name = (child.name or '').lower()
+            flags = self.own_flags(child)
+            if self.hidden(child, flags):
+                continue
+            self.note_anchors(child)
+            if name == 'br' or (name in _BLOCKS and self.runs):
+                self.line_break(state)
+            if name == 'img':
+                self.add_image(child)
+            elif name == 'svg':
+                self.add_svg_images(child)
+            elif name != 'br':
+                inner = {**state, **{k: v for k, v in flags.items() if k in _RUN_FLAGS}}
+                if name == 'a' and child.get('href'):
+                    inner['href'] = self.anchor_key(str(child.get('href')))
+                self._inline(child, inner)
 
-        if name == 'img':
-            add_images(el)
-            attach(start)
-            continue
-        if name not in tagset or el.find_parent(_CONTAINERS):
-            continue  # unanchored tag, or rendered as part of its enclosing container
-
-        # Only leaf content <div>s become paragraphs; container divs are skipped,
-        # so div-structured EPUBs survive and content is not double-captured.
-        if name == 'div' and el.find(tags):
-            continue
-
-        add_images(el)  # inline images precede the text they title or illustrate
+    def block(self, el, name: str, flags: dict, state: dict) -> None:
+        self.flush()
+        if flags.get('break_before'):
+            self.page_break = True
+        self.note_anchors(el)
+        inherited = {**state, **{k: v for k, v in flags.items() if k in _RUN_FLAGS}}
+        if 'align' in flags:
+            inherited['align'] = flags['align']
 
         if name in _HEADINGS:
-            text = el.get_text().strip()
-            if text:
-                doc.add_heading(text, int(name[1]))
-
+            runs = self.inline_runs(el, inherited)
+            text = _run_text(runs)
+            block = self.add_block(self.doc.add_heading, text, int(name[1])) if text else None
+            if block is not None and _is_formatted(runs):
+                block['runs'] = runs
+            if block is not None and inherited.get('align') in _SHOWN_ALIGN:
+                block['align'] = inherited['align']
         elif name in ('ul', 'ol'):
-            items = [li.get_text().strip() for li in el.find_all('li', recursive=False)
-                     if li.get_text().strip()]
-            if items:
-                doc.add_list(items, ordered=(name == 'ol'))
-
+            self.list_block(el, name, inherited)
         elif name == 'table':
-            rows = []
-            for tr in el.find_all('tr'):
-                cells = [c.get_text().strip() for c in tr.find_all(['td', 'th'])]
-                if cells:
-                    rows.append(cells)
-            if rows:
-                first = el.find('tr')
-                if first is not None and first.find('th') is not None:
-                    doc.add_table(rows=rows[1:], headers=rows[0])
-                else:
-                    doc.add_table(rows=rows)
+            self.table_block(el, inherited)
+        elif name == 'pre':
+            self.walk(el, {**inherited, 'pre': True})
+        elif name == 'hr':
+            self.add_block(self.doc.add_rule)
+        else:
+            if name == 'blockquote':
+                inherited['quote'] = True
+            self.walk(el, inherited)
+        self.flush()
+        if flags.get('break_after'):
+            self.page_break = True
 
-        else:  # p, pre, blockquote, leaf div
-            text = el.get_text().strip()
-            if text:
-                runs = _paragraph_runs(el)
-                for run in runs:
-                    if run.get('href'):
-                        run['href'] = anchor_key(run['href'])
-                if any(r['bold'] or r['italic'] or r.get('href') for r in runs):
-                    doc.add_paragraph(text, runs=runs)
-                else:
-                    doc.add_paragraph(text)
+    def list_block(self, el, name: str, state: dict) -> None:
+        items, item_runs = [], []
+        entries = el.find_all('li', recursive=False) or [
+            li for li in el.find_all('li') if li.find_parent(['ul', 'ol']) is el]
+        for li in entries:
+            flags = self.own_flags(li)
+            if self.hidden(li, flags):
+                continue
+            self.note_anchors(li)
+            runs = self.inline_runs(li, {**state, **{k: v for k, v in flags.items() if k in _RUN_FLAGS}})
+            if _run_text(runs).strip():
+                items.append(_run_text(runs))
+                item_runs.append(runs)
+        block = self.add_block(self.doc.add_list, items, ordered=(name == 'ol')) if items else None
+        if block is not None and any(_is_formatted(r) for r in item_runs):
+            block['item_runs'] = item_runs
 
-        attach(start)
+    def table_block(self, el, state: dict) -> None:
+        rows: List[List[str]] = []
+        header_row = False
+        for tr in el.find_all('tr'):
+            if tr.find_parent('table') is not el or self.hidden(tr, self.own_flags(tr)):
+                continue
+            cells = [_run_text(self.inline_runs(c, state)) for c in tr.find_all(['td', 'th'], recursive=False)
+                     if not self.hidden(c, self.own_flags(c))]
+            if any(cells):
+                if not rows:
+                    header_row = tr.find('th', recursive=False) is not None
+                rows.append(cells)
+        if rows:
+            if header_row:
+                self.add_block(self.doc.add_table, rows=rows[1:], headers=rows[0])
+            else:
+                self.add_block(self.doc.add_table, rows=rows)
+
+
+def collect_blocks(soup, doc: Document, src: str = '', resolve_image=None,
+                   load_stylesheet=None, carry=()) -> list:
+    """Append content blocks from a parsed HTML tree; return anchors left unplaced.
+
+    Captures headings, paragraphs (as runs carrying bold/italic/underline/
+    strike/sup/sub/monospace and ``href``, whether set by tags or by CSS),
+    alignment, lists, tables, blockquotes, rules and preformatted text.
+    ``<br>`` becomes a ``\\n`` inside the text; source whitespace collapses as a
+    browser would render it.
+
+    ``src`` names the source document so element ids become ``anchors`` on the
+    block that contains them, letting ebook writers resolve internal links; the
+    first block also carries ``src`` itself. ``resolve_image`` maps an <img> src
+    to ``(name, data, format)`` (or None). ``load_stylesheet`` maps a <link>
+    href to CSS text (or None) so class-based formatting is honoured.
+
+    Anchors after the last block (an empty chapter file, an id at the very end)
+    are returned; pass them as ``carry`` to the next document so they land on
+    its first block instead of vanishing.
+    """
+    from convertext.converters.css import Styles, parse_stylesheet
+    sheets = []
+    for el in soup.find_all(['link', 'style']):
+        if el.name == 'style':
+            sheets.append(parse_stylesheet(el.get_text()))
+        elif load_stylesheet and 'stylesheet' in (el.get('rel') or []) and el.get('href'):
+            css = load_stylesheet(str(el.get('href')))
+            if css:
+                sheets.append(parse_stylesheet(css))
+
+    collector = _BlockCollector(doc, src, resolve_image, Styles(sheets), carry)
+    # The whole tree, not just <body>: malformed pages and KF8 text keep content
+    # outside it, and TOC entries often target the body's own id.
+    collector.walk(soup, {})
+    collector.flush()
+    return collector.pending

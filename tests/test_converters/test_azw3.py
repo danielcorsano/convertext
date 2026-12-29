@@ -4,6 +4,8 @@ import tempfile
 from pathlib import Path
 import struct
 
+from convertext.converters.ebooks.palmdoc import palmdoc_compress, palmdoc_decompress
+
 
 def test_azw3_write_basic():
     """TXT to AZW3 produces non-empty file."""
@@ -77,10 +79,6 @@ def test_azw3_kf8_header():
 
 def test_palmdoc_compress_decompress():
     """PalmDOC compression roundtrip with ASCII and UTF-8."""
-    from convertext.converters.ebooks.azw3 import ToAzw3Converter, Azw3Converter
-    writer = ToAzw3Converter()
-    reader = Azw3Converter()
-
     test_cases = [
         b"Hello World",
         b"<p>Simple paragraph</p>",
@@ -92,8 +90,8 @@ def test_palmdoc_compress_decompress():
         "<p>A\u00e7\u00e3o \u00fcber stra\u00dfe</p>".encode('utf-8'),
     ]
     for data in test_cases:
-        compressed = writer._palmdoc_compress(data)
-        decompressed = reader._palmdoc_decompress(compressed)
+        compressed = palmdoc_compress(data)
+        decompressed = palmdoc_decompress(compressed)
         assert decompressed == data, f"Roundtrip failed for: {data!r}\nGot: {decompressed!r}"
 
 
@@ -460,7 +458,7 @@ def test_kf8_skeleton_content():
 
 def test_kf8_xhtml_skeleton():
     """First text record decompresses to valid XHTML with XML declaration and xmlns."""
-    from convertext.converters.ebooks.azw3 import ToAzw3Converter, _palmdoc_compress
+    from convertext.converters.ebooks.azw3 import ToAzw3Converter
     import struct as _struct
 
     converter = ToAzw3Converter()
@@ -484,8 +482,7 @@ def test_kf8_xhtml_skeleton():
         rec_data = data[rec_start:rec_end]
 
         # Decompress PalmDOC
-        from convertext.converters.ebooks.azw3 import Azw3Converter
-        decompressed = Azw3Converter()._palmdoc_decompress(rec_data).decode('utf-8')
+        decompressed = palmdoc_decompress(rec_data).decode('utf-8')
 
         assert decompressed.startswith('<?xml version="1.0"')
         assert 'xmlns="http://www.w3.org/1999/xhtml"' in decompressed
@@ -493,7 +490,7 @@ def test_kf8_xhtml_skeleton():
 
 def test_kf8_xhtml_renders():
     """Decompressed skeleton contains body element with correct aid attribute."""
-    from convertext.converters.ebooks.azw3 import ToAzw3Converter, Azw3Converter
+    from convertext.converters.ebooks.azw3 import ToAzw3Converter
     import struct as _struct
 
     converter = ToAzw3Converter()
@@ -512,7 +509,7 @@ def test_kf8_xhtml_renders():
         rec_offsets = [_struct.unpack('>I', data[78 + i*8: 82 + i*8])[0] for i in range(num_records)]
 
         rec_data = data[rec_offsets[1]:rec_offsets[2]]
-        decompressed = Azw3Converter()._palmdoc_decompress(rec_data).decode('utf-8')
+        decompressed = palmdoc_decompress(rec_data).decode('utf-8')
 
         # Extract just the skeleton (up to and including </html>)
         html_end = decompressed.index('</html>') + len('</html>')

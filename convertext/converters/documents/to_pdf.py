@@ -24,6 +24,11 @@ from convertext.converters.readers import read_html, read_txt
 from convertext.converters.base import BaseConverter, Document
 from convertext.converters.utils import escape_html
 
+def _markup(text: str) -> str:
+    """Escape text for ReportLab's paragraph markup, keeping line breaks."""
+    return '<br/>'.join(escape_html(line) for line in text.split('\n'))
+
+
 class ToPdfConverter(BaseConverter):
     """Convert various formats to PDF using ReportLab."""
 
@@ -117,7 +122,7 @@ class ToPdfConverter(BaseConverter):
                 textColor=colors.black,
                 spaceAfter=12,
             )
-            story.append(Paragraph(doc.metadata['title'], title_style))
+            story.append(Paragraph(_markup(doc.metadata['title']), title_style))
 
         if doc.metadata.get('author'):
             author_style = ParagraphStyle(
@@ -128,15 +133,15 @@ class ToPdfConverter(BaseConverter):
                 spaceAfter=20,
                 alignment=TA_CENTER,
             )
-            story.append(Paragraph(f"By {doc.metadata['author']}", author_style))
+            story.append(Paragraph(f"By {_markup(doc.metadata['author'])}", author_style))
 
         for block in doc.content:
             if block['type'] == 'heading':
                 level = min(block['level'], 6)
-                story.append(Paragraph(block['data'], heading_styles[level]))
+                story.append(Paragraph(_markup(block['data']), heading_styles[level]))
 
             elif block['type'] in ['paragraph', 'text']:
-                story.append(Paragraph(block['data'], styles['Normal']))
+                story.append(Paragraph(_markup(block['data']), styles['Normal']))
                 story.append(Spacer(1, 0.2 * inch))
 
             elif block['type'] == 'run':
@@ -170,7 +175,7 @@ class ToPdfConverter(BaseConverter):
             elif block['type'] == 'list':
                 items = []
                 for item in block['items']:
-                    items.append(ListItem(Paragraph(item, styles['Normal'])))
+                    items.append(ListItem(Paragraph(_markup(str(item)), styles['Normal'])))
 
                 list_style = 'decimal' if block.get('ordered') else 'bullet'
                 story.append(ListFlowable(items, bulletType=list_style))
@@ -187,7 +192,7 @@ class ToPdfConverter(BaseConverter):
                         pass
 
             elif block['type'] == 'link':
-                link_text = f'<a href="{block["url"]}" color="blue">{block["text"]}</a>'
+                link_text = f'<a href="{escape_html(block["url"])}" color="blue">{_markup(block["text"])}</a>'
                 story.append(Paragraph(link_text, styles['Normal']))
 
         pdf_doc.build(story)

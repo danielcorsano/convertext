@@ -18,7 +18,10 @@ def palmdoc_compress(data: bytes) -> bytes:
     """Compress data using PalmDOC LZ77 compression.
 
     Anchors a 3-byte match with bytes.rfind over the full 2047-byte window
-    (C-speed), then extends up to 10 bytes; falls back to a literal on a miss.
+    (C-speed), then extends up to 10 bytes; on a miss, a space followed by a
+    character in 0x40-0x7F packs into one byte, else a literal is written.
+    A match never overlaps the bytes it produces: decoders that copy with
+    memmove rather than byte by byte would otherwise rebuild the wrong text.
     """
     result = bytearray()
     i = 0
@@ -28,12 +31,12 @@ def palmdoc_compress(data: bytes) -> bytes:
         best_len = 0
         best_dist = 0
 
-        if n - i >= 3 and i >= 1:
+        if n - i >= 3 and i >= 3:
             window_start = max(0, i - 2047)
-            found = data.rfind(data[i:i + 3], window_start, i + 2)
-            if found != -1 and found < i:
+            found = data.rfind(data[i:i + 3], window_start, i)
+            if found != -1:
                 length = 3
-                while (length < 10 and i + length < n
+                while (length < 10 and i + length < n and found + length < i
                        and data[found + length] == data[i + length]):
                     length += 1
                 best_len = length
@@ -43,6 +46,9 @@ def palmdoc_compress(data: bytes) -> bytes:
             code = 0x8000 | (best_dist << 3) | (best_len - 3)
             result.extend(struct.pack('>H', code))
             i += best_len
+        elif data[i] == 0x20 and i + 1 < n and 0x40 <= data[i + 1] <= 0x7F:
+            result.append(data[i + 1] ^ 0x80)
+            i += 2
         elif 0x09 <= data[i] <= 0x7F:
             result.append(data[i])
             i += 1
@@ -55,6 +61,26 @@ def palmdoc_compress(data: bytes) -> bytes:
             result.extend(data[i:end])
             i = end
     return bytes(result)
+
+
+def strip_trailing_entries(record: bytes, extra_data_flags: int) -> bytes:
+    """Remove a text record's trailing entries before decompression.
+
+    Each flag bit above bit 0 adds an entry ending in its own size, a varint
+    read backwards from the record's end (high bit on its first byte); entries
+    are stacked with bit 1 outermost. Bit 0 is the multibyte overlap, whose
+    size is the low two bits of its last byte plus one.
+    """
+    size = len(record)
+    for bit in range(1, 16):
+        if extra_data_flags & (1 << bit):
+            value = 0
+            for byte in record[max(0, size - 4):size]:
+                value = (byte & 0x7F) if byte & 0x80 else (value << 7) | (byte & 0x7F)
+            size -= value
+    if extra_data_flags & 1 and size > 0:
+        size -= (record[size - 1] & 3) + 1
+    return record[:max(size, 0)]
 
 
 def palmdoc_decompress(data: bytes) -> bytes:

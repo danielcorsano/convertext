@@ -1,6 +1,5 @@
 """Tests for text converter."""
 
-from pathlib import Path
 from convertext.converters.documents.txt import TxtConverter
 
 

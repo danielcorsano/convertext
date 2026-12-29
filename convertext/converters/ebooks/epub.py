@@ -1,6 +1,7 @@
 """EPUB format converter - native Python implementation."""
 
 import datetime as dt
+import warnings
 import posixpath
 from pathlib import Path
 from typing import Any, Dict, List
@@ -9,7 +10,7 @@ import zipfile
 from lxml import etree
 from bs4 import BeautifulSoup
 
-from convertext.converters.readers import collect_blocks, image_format, read_source
+from convertext.converters.readers import collect_blocks, data_uri_image, image_format, read_source
 from convertext.converters.ebooks.htmlbuild import block_to_html
 from convertext.converters.utils import escape_html
 from convertext.converters.base import BaseConverter, Document
@@ -51,28 +52,10 @@ class EpubConverter(BaseConverter):
 
             # Parse OPF for metadata and spine
             opf = etree.fromstring(zf.read(opf_path))
-            base_dir = '' if str(Path(opf_path).parent) in ('', '.') else str(Path(opf_path).parent)
+            base_dir = posixpath.dirname(opf_path)  # zip paths are POSIX on every OS
 
-            # Extract metadata
             ns = {'opf': 'http://www.idpf.org/2007/opf', 'dc': 'http://purl.org/dc/elements/1.1/'}
-
-            title = opf.find('.//dc:title', ns)
-            if title is not None and title.text:
-                doc.metadata['title'] = title.text
-
-            creator = opf.find('.//dc:creator', ns)
-            if creator is not None and creator.text:
-                doc.metadata['author'] = creator.text
-
-            lang = opf.find('.//dc:language', ns)
-            if lang is not None and lang.text:
-                doc.metadata['language'] = lang.text
-
-            for tag, key in [('dc:description', 'description'), ('dc:publisher', 'publisher'),
-                             ('dc:subject', 'subject'), ('dc:date', 'date')]:
-                el = opf.find(f'.//{tag}', ns)
-                if el is not None and el.text:
-                    doc.metadata[key] = el.text.strip()
+            doc.metadata.update(_read_metadata(opf, ns))
 
             # Get spine order (reading order)
             manifest = {item.get('id'): item.get('href')
@@ -80,42 +63,40 @@ class EpubConverter(BaseConverter):
             manifest_types = {item.get('id'): item.get('media-type', '')
                              for item in opf.findall('.//opf:manifest/opf:item', ns)}
 
-            # Extract cover image
-            cover_id = None
-            cover_meta = opf.find('.//opf:metadata/opf:meta[@name="cover"]', ns)
-            if cover_meta is not None:
-                cover_id = cover_meta.get('content')
-            if not cover_id:
-                for item in opf.findall('.//opf:manifest/opf:item', ns):
-                    if 'cover-image' in (item.get('properties') or ''):
-                        cover_id = item.get('id')
-                        break
-            if cover_id and cover_id in manifest:
+            cover_id = _cover_id(opf, ns, manifest, manifest_types)
+            if cover_id:
                 cover_href = _zpath(base_dir, manifest[cover_id])
                 try:
                     cover_data = zf.read(cover_href)
                     fmt = manifest_types.get(cover_id, '').split('/')[-1].replace('jpeg', 'jpg')
                     doc.images['cover'] = {'data': cover_data, 'format': fmt or 'jpg'}
-                except Exception:
-                    pass
+                except KeyError:
+                    warnings.warn(f"Cover image {cover_href} is missing from the EPUB", stacklevel=2)
 
             doc.toc = _read_toc(zf, opf, ns, manifest, base_dir)
+            doc.landmarks = _read_landmarks(zf, opf, ns, base_dir)
 
             spine_items = opf.findall('.//opf:spine/opf:itemref', ns)
+            load_stylesheet = _stylesheet_loader(zf)
+            carry: List[str] = []
 
             # Read content in spine order
             for itemref in spine_items:
                 idref = itemref.get('idref')
-                if idref in manifest:
-                    content_path = _zpath(base_dir, manifest[idref])
-
-                    try:
-                        content = zf.read(content_path).decode('utf-8', errors='ignore')
-                        soup = BeautifulSoup(content, 'html.parser')
-                        collect_blocks(soup, doc, src=content_path,
-                                       resolve_image=_image_resolver(zf, content_path))
-                    except Exception:
-                        continue
+                if idref not in manifest or not _is_document(manifest_types.get(idref, ''),
+                                                             manifest[idref]):
+                    continue
+                content_path = _zpath(base_dir, manifest[idref])
+                try:
+                    raw = zf.read(content_path)
+                except KeyError:
+                    warnings.warn(f"Spine item {content_path} is missing from the EPUB", stacklevel=2)
+                    continue
+                soup = BeautifulSoup(_decode(raw), 'html.parser')
+                carry = collect_blocks(soup, doc, src=content_path,
+                                       resolve_image=_image_resolver(zf, content_path),
+                                       load_stylesheet=lambda href, p=content_path: load_stylesheet(p, href),
+                                       carry=carry)
 
         return doc
 
@@ -304,6 +285,10 @@ class ToEpubConverter(BaseConverter):
 </html>'''
                 zf.writestr(f'OEBPS/{filename}', xhtml)
 
+            # Joined outside the f-strings: a backslash inside one is a syntax error before Python 3.12.
+            manifest_xml, spine_xml, toc_xml = (''.join(item + '\n' for item in items)
+                                                for items in (manifest_items, spine_items, toc_items))
+
             # content.opf
             opf = f'''<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
@@ -317,10 +302,10 @@ class ToEpubConverter(BaseConverter):
   </metadata>
   <manifest>
     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
-{''.join([item + '\n' for item in manifest_items])}
+{manifest_xml}
   </manifest>
   <spine toc="ncx">
-{''.join([item + '\n' for item in spine_items])}
+{spine_xml}
   </spine>
 </package>'''
             zf.writestr('OEBPS/content.opf', opf)
@@ -336,7 +321,7 @@ class ToEpubConverter(BaseConverter):
     <text>{escape_html(title)}</text>
   </docTitle>
   <navMap>
-{''.join([item + '\n' for item in toc_items])}
+{toc_xml}
   </navMap>
 </ncx>'''
             zf.writestr('OEBPS/toc.ncx', ncx)
@@ -373,15 +358,132 @@ def _zpath(base: str, href: str) -> str:
     href = unquote(href)
     return posixpath.normpath(posixpath.join(base, href)) if base else href
 
+def _is_document(media_type: str, href: str) -> bool:
+    """True for spine items holding (X)HTML; a spine may also list SVG or images."""
+    if media_type:
+        return 'html' in media_type or media_type == 'application/x-dtbook+xml'
+    return href.lower().rsplit('.', 1)[-1] in ('xhtml', 'html', 'htm', 'xml')
+
+def _decode(raw: bytes):
+    """UTF-8 text (a byte-order mark dropped), or the bytes so the parser honours a declared encoding."""
+    try:
+        return raw.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return raw
+
+def _text(el) -> str:
+    return ' '.join(''.join(el.itertext()).split())
+
+def _read_metadata(opf, ns: dict) -> Dict[str, str]:
+    """Title, authors, language and the descriptive fields, whitespace normalised.
+
+    Every creator credited as author is kept (joined with ' & '); translators,
+    editors and illustrators are left out when the package marks their role.
+    """
+    meta: Dict[str, str] = {}
+    for tag, key in [('dc:title', 'title'), ('dc:language', 'language'), ('dc:publisher', 'publisher'),
+                     ('dc:subject', 'subject'), ('dc:date', 'date'), ('dc:description', 'description')]:
+        value = next((_text(el) for el in opf.findall(f'.//{tag}', ns) if _text(el)), '')
+        if value:
+            meta[key] = value
+    if meta.get('description'):
+        meta['description'] = ' '.join(BeautifulSoup(meta['description'], 'html.parser').get_text(' ').split())
+
+    roles = {(m.get('refines') or '').lstrip('#'): (m.text or '').strip().lower()
+             for m in opf.findall('.//opf:meta[@property="role"]', ns)}
+    creators = [(el, _text(el)) for el in opf.findall('.//dc:creator', ns) if _text(el)]
+    authors: List[str] = []
+    for el, name in creators:
+        role = (el.get(f"{{{ns['opf']}}}role") or roles.get(el.get('id') or '', '')).strip().lower()
+        if role in ('', 'aut') and name not in authors:
+            authors.append(name)
+    if authors or creators:
+        meta['author'] = ' & '.join(authors) if authors else creators[0][1]
+    return meta
+
+def _cover_id(opf, ns: dict, manifest: dict, media_types: dict):
+    """Manifest id of the cover image: EPUB 2 meta, EPUB 3 property, then a manifest image named cover."""
+    images = [i for i in manifest if media_types.get(i, '').startswith('image/')]
+    meta = opf.find('.//opf:metadata/opf:meta[@name="cover"]', ns)
+    content = meta.get('content') if meta is not None else None
+    if content in images:
+        return content
+    by_href = [i for i in images if content and manifest[i] == content]
+    if by_href:
+        return by_href[0]
+    for item in opf.findall('.//opf:manifest/opf:item', ns):
+        if 'cover-image' in (item.get('properties') or '').split() and item.get('id') in images:
+            return item.get('id')
+    for field in (lambda i: i, lambda i: posixpath.basename(manifest[i])):
+        named = [i for i in images if 'cover' in field(i).lower()]
+        if named:
+            return named[0]
+    return None
+
+def _anchor(base: str, href: str) -> str:
+    """An href as an anchor key: the zip path, plus the fragment when there is one."""
+    target, _, fragment = href.partition('#')
+    path = _zpath(base, target)
+    return f'{path}#{unquote(fragment)}' if fragment else path
+
+def _nav_document(zf, opf, ns: dict, base_dir: str):
+    """The EPUB 3 navigation document as (soup, its directory), or (None, '')."""
+    for item in opf.findall('.//opf:manifest/opf:item', ns):
+        if 'nav' in (item.get('properties') or '').split() and item.get('href'):
+            nav_path = _zpath(base_dir, item.get('href'))
+            try:
+                return BeautifulSoup(_decode(zf.read(nav_path)), 'html.parser'), posixpath.dirname(nav_path)
+            except KeyError:
+                warnings.warn(f"Navigation document {nav_path} is missing from the EPUB", stacklevel=2)
+            break
+    return None, ''
+
+_LANDMARK_TYPES = {'toc': 'toc', 'text': 'text', 'start': 'text', 'bodymatter': 'text'}
+
+def _read_landmarks(zf, opf, ns: dict, base_dir: str) -> Dict[str, str]:
+    """The book's own contents page and start of text, from the EPUB 2 guide or EPUB 3 landmarks."""
+    found: Dict[str, str] = {}
+    for ref in opf.findall('.//opf:guide/opf:reference', ns):
+        kind = _LANDMARK_TYPES.get((ref.get('type') or '').lower())
+        if kind and ref.get('href') and kind not in found:
+            found[kind] = _anchor(base_dir, ref.get('href'))
+    soup, nav_dir = _nav_document(zf, opf, ns, base_dir)
+    nav = soup.find('nav', attrs={'epub:type': 'landmarks'}) if soup is not None else None
+    for a in nav.find_all('a', href=True) if nav is not None else ():
+        for kind in (_LANDMARK_TYPES.get(t) for t in str(a.get('epub:type') or '').lower().split()):
+            if kind and kind not in found:
+                found[kind] = _anchor(nav_dir, str(a['href']))
+    return found
+
+def _stylesheet_loader(zf):
+    """Return load(doc_path, href) -> CSS text or None, reading each sheet once."""
+    cache: Dict[str, Any] = {}
+
+    def load(doc_path: str, href: str):
+        path = _zpath(posixpath.dirname(doc_path), href.split('#')[0].split('?')[0])
+        if path not in cache:
+            try:
+                cache[path] = _decode(zf.read(path))
+                if isinstance(cache[path], bytes):
+                    cache[path] = cache[path].decode('latin-1')
+            except KeyError:
+                cache[path] = None
+        return cache[path]
+
+    return load
+
 def _image_resolver(zf, doc_path: str):
     """Return a resolver mapping an <img> src to (name, data, format)."""
     base = posixpath.dirname(doc_path)
 
     def resolve(href: str):
+        if href.startswith('data:'):
+            return data_uri_image(href)
+        path = _zpath(base, href.split('#')[0].split('?')[0])
         try:
-            path = _zpath(base, href)
             data = zf.read(path)
-        except Exception:
+        except KeyError:
+            warnings.warn(f"Image {path} is missing from the EPUB", stacklevel=2)
             return None
         return path, data, image_format(path)
 
@@ -404,7 +506,8 @@ def _read_toc(zf, opf, ns: dict, manifest: dict, base_dir: str) -> List[Dict[str
         ncx_dir = posixpath.dirname(ncx_path)
         try:
             nav_map = etree.fromstring(zf.read(ncx_path)).find('n:navMap', _NCX_NS)
-        except Exception:
+        except (KeyError, etree.XMLSyntaxError) as error:
+            warnings.warn(f"Unreadable NCX {ncx_path} ({error}); trying the EPUB 3 navigation", stacklevel=2)
             nav_map = None
 
         def walk(node, level):
@@ -425,28 +528,12 @@ def _read_toc(zf, opf, ns: dict, manifest: dict, base_dir: str) -> List[Dict[str
     if entries:
         return entries
 
-    # EPUB 3 navigation document
-    for item in opf.findall('.//opf:manifest/opf:item', ns):
-        if 'nav' not in (item.get('properties') or '').split():
-            continue
-        nav_path = _zpath(base_dir, item.get('href'))
-        try:
-            soup = BeautifulSoup(zf.read(nav_path).decode('utf-8', 'ignore'), 'html.parser')
-        except Exception:
-            break
-        nav = soup.find('nav', attrs={'epub:type': 'toc'}) or soup.find('nav')
-        if nav is None:
-            break
-        nav_dir = posixpath.dirname(nav_path)
-        for a in nav.find_all('a', href=True):
-            href = a['href']
-            if isinstance(href, list):  # bs4 hands back a list for multi-valued attrs
-                href = href[0] if href else ''
-            target, _, fragment = href.partition('#')
-            entries.append({'label': a.get_text().strip(),
-                            'src': _zpath(nav_dir, target), 'fragment': unquote(fragment),
-                            'level': max(len(a.find_parents('ol')) - 1, 0)})
-        break
-
+    soup, nav_dir = _nav_document(zf, opf, ns, base_dir)
+    nav = (soup.find('nav', attrs={'epub:type': 'toc'}) or soup.find('nav')) if soup is not None else None
+    for a in nav.find_all('a', href=True) if nav is not None else ():
+        target, _, fragment = str(a['href']).partition('#')
+        entries.append({'label': a.get_text().strip(),
+                        'src': _zpath(nav_dir, target), 'fragment': unquote(fragment),
+                        'level': max(len(a.find_parents('ol')) - 1, 0)})
     return entries
 

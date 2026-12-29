@@ -14,6 +14,7 @@ class Document:
         self.images: Dict[str, Dict[str, Any]] = {}
         self.styles: Dict[str, Any] = {}
         self.toc: List[Dict[str, Any]] = []
+        self.landmarks: Dict[str, str] = {}  # 'toc' / 'text' -> anchor key, from the source's guide
 
     def add_text(self, text: str, style: Optional[str] = None):
         """Add text content."""
@@ -77,6 +78,10 @@ class Document:
     def add_list(self, items: List[str], ordered: bool = False):
         """Add list block (ordered or unordered)."""
         self.content.append({"type": "list", "items": items, "ordered": ordered})
+
+    def add_rule(self):
+        """Add a horizontal rule (a scene or section break)."""
+        self.content.append({"type": "rule"})
 
     def add_link(self, text: str, url: str):
         """Add hyperlink."""

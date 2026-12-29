@@ -1,6 +1,5 @@
 """Tests for configuration management."""
 
-from pathlib import Path
 from convertext.config import Config
 
 

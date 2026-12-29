@@ -11,8 +11,15 @@ from convertext.converters.ebooks.epub import EpubConverter, ToEpubConverter
 from convertext.converters.documents.pdf_to_epub import PdfToEpubConverter
 
 
+_loaded = False
+
+
 def load_converters():
-    """Load and register all available converters."""
+    """Load and register all available converters, once per process."""
+    global _loaded
+    if _loaded:
+        return
+    _loaded = True
     register_converter(TxtConverter())
     register_converter(PDFConverter())
     register_converter(MarkdownConverter())

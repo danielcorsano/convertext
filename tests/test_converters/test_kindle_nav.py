@@ -26,8 +26,23 @@ def _rawml(path: Path) -> bytes:
     offsets = [struct.unpack('>I', data[78 + 8 * i:82 + 8 * i])[0] for i in range(count)]
     offsets.append(len(data))
     num_text = struct.unpack('>H', data[offsets[0] + 8:offsets[0] + 10])[0]
-    return b''.join(palmdoc_decompress(data[offsets[i]:offsets[i + 1]])
+    flags = struct.unpack('>H', data[offsets[0] + 0xF2:offsets[0] + 0xF4])[0]
+    return b''.join(palmdoc_decompress(_strip_trailers(data[offsets[i]:offsets[i + 1]], flags))
                     for i in range(1, 1 + num_text))
+
+
+def _strip_trailers(record: bytes, flags: int) -> bytes:
+    """Drop a text record's trailing entries (MOBI extra_data_flags) before decompressing."""
+    size = len(record)
+    for bit in range(1, 16):
+        if flags & (1 << bit):
+            value = 0
+            for b in record[max(0, size - 4):size]:
+                value = (b & 0x7F) if b & 0x80 else (value << 7) | (b & 0x7F)
+            size -= value
+    if flags & 1:
+        size -= (record[size - 1] & 3) + 1
+    return record[:size]
 
 
 def _exth(path: Path) -> dict:
@@ -201,7 +216,11 @@ def test_inline_images_become_records_and_references():
         out = Path(d) / 'book.mobi'
         assert M._write_mobi(doc, out) is True
         assert b'<img recindex="00001">' in _rawml(out)
-        assert struct.unpack('>I', _exth(out)[125])[0] == 1  # image count
+        data = out.read_bytes()
+        rec0 = struct.unpack('>I', data[78:82])[0]
+        first_image = struct.unpack('>I', data[rec0 + 0x6C:rec0 + 0x70])[0]
+        image = struct.unpack('>I', data[78 + 8 * first_image:82 + 8 * first_image])[0]
+        assert data[image:image + 2] == b'\xff\xd8'  # recindex 1 is a JPEG record
 
 
 def test_image_format_normalisation():

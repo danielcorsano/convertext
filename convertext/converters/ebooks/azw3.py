@@ -4,15 +4,16 @@ import html as _html
 import random
 import struct
 import time
+import warnings
 from collections import namedtuple
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from convertext.converters.readers import read_source
+from convertext.converters.readers import collect_blocks, read_source
 from convertext.converters.base import BaseConverter, Document
 from convertext.converters.ebooks.palmdoc import (
-    palmdoc_compress as _palmdoc_compress, palmdoc_decompress,
+    palmdoc_compress as _palmdoc_compress, palmdoc_decompress, strip_trailing_entries,
     FLIS as _FLIS, EOF as _EOF,
 )
 from convertext.converters.ebooks.htmlbuild import block_to_html
@@ -66,9 +67,13 @@ class Azw3Converter(BaseConverter):
             compression = struct.unpack('>H', rec0[0:2])[0]
             text_length = struct.unpack('>I', rec0[4:8])[0]
             num_text_records = struct.unpack('>H', rec0[8:10])[0]
+            if compression not in (1, 2):
+                raise ValueError(f"{path.name}: HUFF/CDIC compressed text is not supported")
+            if struct.unpack('>H', rec0[12:14])[0]:
+                raise ValueError(f"{path.name}: the book is DRM-encrypted")
 
             mobi_header_len = struct.unpack('>I', rec0[20:24])[0]
-            encoding_val = struct.unpack('>I', rec0[28:32])[0]
+            codec = 'utf-8' if struct.unpack('>I', rec0[28:32])[0] == 65001 else 'cp1252'
 
             extra_data_flags = 0
             if mobi_header_len >= 228 and len(rec0) >= 244:
@@ -78,7 +83,6 @@ class Azw3Converter(BaseConverter):
             if exth_flags & 0x40:
                 exth_offset = 16 + mobi_header_len
                 if exth_offset + 12 <= len(rec0) and rec0[exth_offset:exth_offset+4] == b'EXTH':
-                    exth_len = struct.unpack('>I', rec0[exth_offset+4:exth_offset+8])[0]
                     exth_count = struct.unpack('>I', rec0[exth_offset+8:exth_offset+12])[0]
                     pos = exth_offset + 12
                     for _ in range(exth_count):
@@ -88,9 +92,11 @@ class Azw3Converter(BaseConverter):
                         rec_len = struct.unpack('>I', rec0[pos+4:pos+8])[0]
                         rec_data = rec0[pos+8:pos+rec_len]
                         if rec_type == 100:
-                            doc.metadata['author'] = rec_data.decode('utf-8', errors='ignore')
+                            doc.metadata['author'] = rec_data.decode(codec, errors='replace')
                         elif rec_type == 503:
-                            doc.metadata['title'] = rec_data.decode('utf-8', errors='ignore')
+                            doc.metadata['title'] = rec_data.decode(codec, errors='replace')
+                        if rec_len < 8:
+                            break
                         pos += rec_len
 
             file_size = path.stat().st_size
@@ -104,32 +110,10 @@ class Azw3Converter(BaseConverter):
                 f.seek(start)
                 record_data = f.read(end - start)
 
-                # Strip trailing bytes per extra_data_flags bits (sequential, high
-                # bits first). Note: this stripper only handles up to 2-byte sizes.
-                n = 0
-                for bit in range(15, 0, -1):
-                    if extra_data_flags & (1 << bit):
-                        b = record_data[-1 - n]
-                        sz = b & 0x7f
-                        if not (b & 0x80):
-                            sz = (sz << 7) | (record_data[-2 - n] & 0x7f)
-                            n += 1
-                        n += sz + 1
-                if extra_data_flags & 1:
-                    b = record_data[-1 - n]
-                    n += (b & 3) + 1
-                if n:
-                    record_data = record_data[:-n]
+                record_data = strip_trailing_entries(record_data, extra_data_flags)
+                raw_parts.append(palmdoc_decompress(record_data) if compression == 2 else record_data)
 
-                try:
-                    if compression == 2:
-                        raw_parts.append(self._palmdoc_decompress(record_data))
-                    else:
-                        raw_parts.append(record_data)
-                except Exception:
-                    continue
-
-            html_content = b''.join(raw_parts).decode('utf-8', errors='ignore')
+            html_content = b''.join(raw_parts)[:text_length].decode(codec, errors='replace')
             from bs4 import BeautifulSoup
             soup = BeautifulSoup(html_content, 'html.parser')
 
@@ -137,22 +121,9 @@ class Azw3Converter(BaseConverter):
             if title_tag and not doc.metadata.get('title'):
                 doc.metadata['title'] = title_tag.get_text()
 
-            for element in soup.find_all(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']):
-                if element.name.startswith('h'):
-                    level = int(element.name[1])
-                    text = element.get_text().strip()
-                    if text:
-                        doc.add_heading(text, level)
-                elif element.name == 'p':
-                    text = element.get_text().strip()
-                    if text:
-                        doc.add_paragraph(text)
+            collect_blocks(soup, doc)
 
         return doc
-
-    def _palmdoc_decompress(self, data: bytes) -> bytes:
-        """Decompress PalmDOC compressed data."""
-        return palmdoc_decompress(data)
 
     def _write_txt(self, doc: Document, path: Path) -> bool:
         with open(path, 'w', encoding='utf-8') as f:
@@ -305,9 +276,6 @@ class ToAzw3Converter(BaseConverter):
 
         return True
 
-    def _palmdoc_compress(self, data: bytes) -> bytes:
-        return _palmdoc_compress(data)
-
 # --- KF8 helper functions ---
 
 def _esc(text: str) -> str:
@@ -346,8 +314,9 @@ def _align4(data: bytes) -> bytes:
 def _to_jpeg(data: bytes, max_size: tuple, quality: int):
     """Re-encode image bytes as a Kindle-safe JPEG; None if unreadable.
 
-    A JPEG already inside the size limit is passed through untouched, matching
-    what Calibre does. PIL reads only the header on open, so this is ~16x faster
+    A baseline JPEG already inside the size limit is passed through untouched,
+    matching what Calibre does; a progressive one is re-encoded, since older
+    Kindles cannot decode it. PIL reads only the header on open, so this is ~16x faster
     per image and avoids a generational quality loss. The trade-off is size: an
     inefficiently encoded source JPEG stays as-is rather than being squeezed
     (measured ~1.9x larger for one book's chapter art), which is the right call
@@ -356,10 +325,17 @@ def _to_jpeg(data: bytes, max_size: tuple, quality: int):
     try:
         from PIL import Image
         opened = Image.open(BytesIO(data))
-        if (opened.format == 'JPEG' and opened.mode == 'RGB'
+        if (opened.format == 'JPEG' and opened.mode in ('RGB', 'L')
+                and not opened.info.get('progressive') and not opened.info.get('progression')
                 and opened.width <= max_size[0] and opened.height <= max_size[1]):
             return data
-        img = opened.convert('RGB') if opened.mode != 'RGB' else opened
+        if opened.mode in ('RGBA', 'LA') or 'transparency' in opened.info:
+            # JPEG has no alpha: flatten onto white, or transparent areas turn black.
+            rgba = opened.convert('RGBA')
+            img = Image.new('RGB', rgba.size, (255, 255, 255))
+            img.paste(rgba, mask=rgba.getchannel('A'))
+        else:
+            img = opened.convert('RGB') if opened.mode != 'RGB' else opened
         img.thumbnail(max_size, Image.Resampling.LANCZOS)
         buf = BytesIO()
         img.save(buf, 'JPEG', quality=quality)
@@ -384,24 +360,29 @@ def _prepare_image_records(doc: Document, inline: bool = False) -> tuple:
             records.extend([cover_jpeg, thumb_jpeg])
             cover_off, thumb_off = 0, 1
         else:
-            import warnings
-            warnings.warn("Cover image could not be processed; book will have no cover")
+            warnings.warn("Cover image could not be processed; book will have no cover", stacklevel=2)
 
     recindex = {}
     if inline:
         skipped = 0
+        # One record per distinct image: an EPUB's cover page shows the same file
+        # as its cover metadata, and ornaments repeat under different names.
+        by_data = {cover_info['data']: cover_off + 1} if cover_info and cover_off >= 0 else {}
         for name, info in doc.images.items():
             if name == 'cover':
                 continue
-            jpeg = _to_jpeg(info.get('data', b''), (1200, 1600), 75)
+            data = info.get('data', b'')
+            if data in by_data:
+                recindex[name] = by_data[data]
+                continue
+            jpeg = _to_jpeg(data, (1200, 1600), 75)
             if jpeg is None:
                 skipped += 1
                 continue
-            recindex[name] = len(records) + 1  # MOBI recindex is 1-based
+            recindex[name] = by_data[data] = len(records) + 1  # MOBI recindex is 1-based
             records.append(jpeg)
         if skipped:
-            import warnings
-            warnings.warn(f"{skipped} inline image(s) could not be processed and were skipped")
+            warnings.warn(f"{skipped} inline image(s) could not be processed and were skipped", stacklevel=2)
 
     return records, cover_off, thumb_off, recindex
 

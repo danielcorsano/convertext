@@ -159,7 +159,7 @@ class ToRtfConverter(BaseConverter):
         cell_width = 2000
         row_parts = ['\\trowd']
 
-        for i, cell in enumerate(cells, 1):
+        for i in range(1, len(cells) + 1):
             row_parts.append(f'\\cellx{i * cell_width}')
 
         row_parts.append('\\pard\\intbl')

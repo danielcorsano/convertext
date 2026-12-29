@@ -95,18 +95,8 @@ def palmdoc_decompress(data: bytes) -> bytes:
 
 def strip_trailing(data: bytes, flags: int) -> bytes:
     """Remove the per-record trailing entries declared by extra_data_flags."""
-    for bit in range(15, 0, -1):
-        if flags & (1 << bit):
-            size = 0
-            for i in range(1, 5):
-                byte = data[-i]
-                size = (size << 7) | (byte & 0x7F)
-                if byte & 0x80:
-                    break
-            data = data[:-size]
-    if flags & 1:
-        data = data[:-((data[-1] & 3) + 1)]
-    return data
+    from convertext.converters.ebooks.palmdoc import strip_trailing_entries
+    return strip_trailing_entries(data, flags)
 
 
 def exth(rec0: bytes) -> dict:

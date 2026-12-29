@@ -2,10 +2,9 @@
 
 import struct
 from pathlib import Path
-import pytest
 
 from convertext.converters.ebooks.mobi import (
-    ToMobiConverter, _palmdoc_compress, _doc_to_html, _build_record0, _write_mobi,
+    ToMobiConverter, _palmdoc_compress, _doc_to_html,
 )
 from convertext.converters.base import Document
 
@@ -38,6 +37,27 @@ def _decompress(data: bytes) -> bytes:
     return bytes(result)
 
 
+def _strip_trailers(record: bytes, flags: int) -> bytes:
+    """Drop a text record's trailing entries (MOBI extra_data_flags) before decompressing."""
+    size = len(record)
+    for bit in range(1, 16):
+        if flags & (1 << bit):
+            value = 0
+            for b in record[max(0, size - 4):size]:
+                value = (b & 0x7F) if b & 0x80 else (value << 7) | (b & 0x7F)
+            size -= value
+    if flags & 1:
+        size -= (record[size - 1] & 3) + 1
+    return record[:size]
+
+
+def _text(s: dict, i: int) -> bytes:
+    """Decompressed text of record i."""
+    records, data = s['records'], s['data']
+    end = records[i + 1] if i + 1 < len(records) else len(data)
+    return _decompress(_strip_trailers(data[records[i]:end], s['extra_flags']))
+
+
 def _read_mobi_structure(path: Path) -> dict:
     """Parse key fields from a MOBI file for assertion."""
     data = path.read_bytes()
@@ -59,6 +79,7 @@ def _read_mobi_structure(path: Path) -> dict:
         'mobi_header_len': struct.unpack('>I', r0[20:24])[0],
         'file_version': struct.unpack('>I', r0[36:40])[0],
         'encoding': struct.unpack('>I', r0[28:32])[0],
+        'extra_flags': struct.unpack('>H', r0[0xF2:0xF4])[0],
         'records': records,
         'data': data,
     }
@@ -124,7 +145,7 @@ def test_doc_to_html_escaping():
     html, toc, _ = _doc_to_html(doc)
     assert '&lt;b&gt;' in html
     assert '&amp;' in html
-    assert '&quot;' in html
+    assert '"quotes"' in html  # text quotes stay literal, as in Calibre's MOBI output
     assert len(toc) == 0
 
 
@@ -151,15 +172,9 @@ def test_mobi_text_length_matches(tmp_path, sample_txt):
     ToMobiConverter().convert(sample_txt, out, {})
 
     s = _read_mobi_structure(out)
-    data = s['data']
-    records = s['records']
     num_text = s['num_text_recs']
 
-    total = 0
-    for i in range(1, num_text + 1):
-        start = records[i]
-        end = records[i + 1] if i + 1 < len(records) else len(data)
-        total += len(_decompress(data[start:end]))
+    total = sum(len(_text(s, i)) for i in range(1, num_text + 1))
 
     assert total == s['text_length']
 
@@ -169,14 +184,9 @@ def test_mobi_content_readable(tmp_path, sample_txt):
     ToMobiConverter().convert(sample_txt, out, {})
 
     s = _read_mobi_structure(out)
-    data = s['data']
-    records = s['records']
     num_text = s['num_text_recs']
 
-    all_text = b''.join(
-        _decompress(data[records[i]:records[i + 1] if i + 1 < len(records) else len(data)])
-        for i in range(1, num_text + 1)
-    ).decode('utf-8')
+    all_text = b''.join(_text(s, i) for i in range(1, num_text + 1)).decode('utf-8')
 
     assert 'Hello World' in all_text or 'hello world' in all_text.lower()
 
@@ -192,13 +202,8 @@ def test_mobi_from_html(tmp_path, sample_html):
     assert ToMobiConverter().convert(sample_html, out, {}) is True
 
     s = _read_mobi_structure(out)
-    data = s['data']
-    records = s['records']
     num_text = s['num_text_recs']
 
-    all_text = b''.join(
-        _decompress(data[records[i]:records[i + 1] if i + 1 < len(records) else len(data)])
-        for i in range(1, num_text + 1)
-    ).decode('utf-8')
+    all_text = b''.join(_text(s, i) for i in range(1, num_text + 1)).decode('utf-8')
 
     assert 'Test Document' in all_text
